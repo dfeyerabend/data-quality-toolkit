@@ -1,19 +1,40 @@
+"""DuckDB engine for the data-quality tool: column diagnostics on a Parquet file.
+
+Produces one table per column group and one report entry per column. The file is
+queried with SQL and never loaded as a whole. Cross-engine definitions (missing
+tokens, IQR factor, ID name patterns) come from ``engines.engines_config``.
+"""
+
+import re
 from pathlib import Path
 
 from .engines_config import (
     MISSING_VALUE_TOKENS,
+    ID_MISSING_TOKENS,
+    ID_NAME_PATTERNS,
     IQR_FACTOR,
-    UNIQUENESS_NAME_SUBSTRING,
 )
-from utils.general_utils import summary_from_report
+from utils.general_utils import tables_from_rows
 
 # Precomputed SQL IN-list of the shared missing tokens, e.g. "na', nan, ..."
 _MISSING_TOKENS_SQL = ", ".join(f"'{t}'" for t in sorted(MISSING_VALUE_TOKENS))
+_ID_MISSING_TOKENS_SQL = ", ".join(f"'{t}'" for t in ID_MISSING_TOKENS)
 
 # DuckDB type names as returned by DESCRIBE
 _INTEGER_TYPES = {"TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT",
                   "UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT", "UHUGEINT"}
 _FLOAT_TYPES = {"FLOAT", "DOUBLE"}
+_ID_TYPES = _INTEGER_TYPES | {"VARCHAR"}
+
+
+# -------------------
+# Helper Functions
+# -------------------
+
+
+def _is_id(dtype: str) -> bool:
+    return dtype in _ID_TYPES
+
 
 def _is_integer(dtype: str) -> bool:
     return dtype in _INTEGER_TYPES
@@ -26,12 +47,10 @@ def _is_float(dtype: str) -> bool:
 def _is_string(dtype: str) -> bool:
     return dtype == "VARCHAR"
 
-# -------------------
-# Helper Functions
-# -------------------
 
 def build_missing_condition(col: str, dtype: str) -> str:
-    """Return a DuckDB boolean expression that is TRUE when a value is missing.
+    """
+    Return a DuckDB boolean expression that is TRUE when a value is missing.
 
     Args:
         col: Column name.
@@ -51,76 +70,9 @@ def build_missing_condition(col: str, dtype: str) -> str:
     return f"{col} IS NULL"
 
 
-def compute_numeric_overview(con, col, dtype, custom_range=None):
-    """Compute negative-value and IQR/custom outlier counts for a numeric column.
-
-    Args:
-        con: Open DuckDB connection with the data available as ``data_table``.
-        col: Column name.
-        dtype: The column's DuckDB type name.
-        custom_range: Optional (lower, upper) overriding the IQR bounds.
-
-    Returns:
-        A dict {n_negative, outliers:{n_low, n_high, lower, upper}}, or None for
-        non-numeric columns.
-    """
-    if not (_is_integer(dtype) or _is_float(dtype)):
-        return None
-
-    n_negative = con.execute(
-        f"SELECT SUM(CASE WHEN {col} < 0 THEN 1 ELSE 0 END) FROM data_table"
-    ).fetchone()[0]
-    n_negative = int(n_negative or 0)
-
-    if custom_range is not None:
-        lower_thresh, upper_thresh = custom_range
-    else:
-        q1, q3 = con.execute(
-            f"SELECT quantile({col}, 0.25), quantile({col}, 0.75) "
-            f"FROM data_table WHERE {col} IS NOT NULL AND isfinite({col})"
-        ).fetchone()
-        if q1 is None or q3 is None:                      # all missing: no bounds
-            return {"n_negative": n_negative,
-                    "outliers": {"n_low": 0, "n_high": 0, "lower": None, "upper": None}}
-        iqr = float(q3 - q1)
-        lower_thresh = float(q1 - IQR_FACTOR * iqr)
-        upper_thresh = float(q3 + IQR_FACTOR * iqr)
-
-    n_low, n_high = con.execute(
-        f"SELECT SUM(CASE WHEN {col} < {lower_thresh} THEN 1 ELSE 0 END), "
-        f"SUM(CASE WHEN {col} > {upper_thresh} THEN 1 ELSE 0 END) "
-        f"FROM data_table WHERE {col} IS NOT NULL AND isfinite({col})"
-    ).fetchone()
-    return {
-        "n_negative": n_negative,
-        "outliers": {
-            "n_low": int(n_low or 0),
-            "n_high": int(n_high or 0),
-            "lower": float(lower_thresh),
-            "upper": float(upper_thresh),
-        },
-    }
-
-
-def needs_uniqueness_check(col: str, dtype: str) -> bool:
-    """Return True if the column should get a uniqueness check.
-
-    Args:
-        col: Column name.
-        dtype: The column's DuckDB type name.
-
-    Returns:
-        True for text columns or names containing the id marker.
-    """
-    if UNIQUENESS_NAME_SUBSTRING in col.lower():
-        return True
-    if _is_string(dtype):
-        return True
-    return False
-
-
 def _select_columns(schema, columns):
-    """Pick the columns to inspect from the table schema.
+    """
+    Pick the columns to inspect from the table schema.
 
     Pipeline: called by ``inspect_data_duckdb`` before the per-column checks.
 
@@ -147,12 +99,271 @@ def _select_columns(schema, columns):
     return [(c, types[c]) for c in columns]
 
 
+# -------------------------
+# Metrics per column group
+# -------------------------
+
+
+def _column_group(col: str, dtype: str) -> str:
+    """
+    Name the group that decides which metrics a column gets.
+
+    Args:
+        col: Column name.
+        dtype: The column's DuckDB type name.
+
+    Returns:
+        "id", "numeric", "text", "date" or "other".
+    """
+
+    if any(re.search(pattern, col) for pattern in ID_NAME_PATTERNS) and _is_id(dtype):
+        return "id"
+    if _is_integer(dtype) or _is_float(dtype):
+        return "numeric"
+    if _is_string(dtype):
+        return "text"
+    if dtype == "DATE" or dtype.startswith("TIMESTAMP"):
+        return "date"
+    return "other"
+
+
+def _inspect_id(con, columns):
+    """
+    Compute the metrics for ID columns.
+
+    Args:
+        con: Open DuckDB connection with the data available as ``data_table``.
+        columns: List of (column name, DuckDB type name) tuples.
+
+    Returns:
+        A dict {column: {metric: value}}.
+    """
+    metrics_by_column = {}
+    for col, dtype in columns:
+        quoted = '"' + col.replace('"', '""') + '"'
+
+        metrics_by_column[col] = con.execute(f"""
+            WITH raw AS (
+                SELECT CAST({quoted} AS VARCHAR) AS raw_value
+                FROM data_table
+            ),
+            cleaned AS (
+                SELECT
+                    raw_value,
+                    IF(LOWER(TRIM(raw_value)) IN ('', {_ID_MISSING_TOKENS_SQL}, {_MISSING_TOKENS_SQL}), NULL, raw_value) AS clean_value
+                FROM raw
+            )
+            SELECT
+                -- completeness
+                COUNT(clean_value) AS n_valid_values,
+                ROUND(100.0 * COUNT(clean_value) / NULLIF(COUNT(*), 0), 2) AS pct_valid_values,
+                ROUND(100.0 * count_if(clean_value IS NULL) / NULLIF(COUNT(*), 0), 2) AS pct_missing_values,
+                ROUND(100.0 * count_if(raw_value IS NULL) / NULLIF(COUNT(*), 0), 2) AS pct_NULL_values,
+                -- distinct values
+                COUNT(DISTINCT clean_value) AS n_unique_values,
+                COUNT(DISTINCT LOWER(TRIM(clean_value))) AS n_unique_normalized,
+                -- most frequent value
+                mode(clean_value) AS top_value,
+                ROUND(100.0 * (
+                    SELECT COUNT(*)
+                    FROM cleaned
+                    WHERE clean_value IS NOT NULL
+                    GROUP BY clean_value
+                    ORDER BY COUNT(*) DESC
+                    LIMIT 1
+                ) / NULLIF(COUNT(clean_value), 0), 2) AS pct_top_value,
+                -- length
+                MIN(LENGTH(clean_value)) AS min_length,
+                MAX(LENGTH(clean_value)) AS max_length,
+                -- id range
+                ROUND(100.0 * count_if(regexp_full_match(clean_value, '[0-9]+')) / NULLIF(COUNT(clean_value), 0), 2) AS pct_digits_only,
+                MIN(IF(regexp_full_match(clean_value, '[0-9]+'), TRY_CAST(clean_value AS BIGINT), NULL)) AS min_id,
+                MAX(IF(regexp_full_match(clean_value, '[0-9]+'), TRY_CAST(clean_value AS BIGINT), NULL)) AS max_id
+            FROM cleaned
+        """
+        ).fetchdf().to_dict("records")[0]
+
+    return metrics_by_column
+
+
+def _inspect_numeric(con, columns, custom_numeric_ranges):
+    """
+    Compute the metrics for numeric columns.
+
+    Args:
+        con: Open DuckDB connection with the data available as ``data_table``.
+        columns: List of (column name, DuckDB type name) tuples.
+        custom_numeric_ranges: Optional {column: (lower, upper)} outlier bounds.
+
+    Returns:
+        A dict {column: {metric: value}}.
+    """
+    metrics_by_column = {}
+    for col, dtype in columns:
+        quoted = '"' + col.replace('"', '""') + '"'
+        lower = f"q1 - {IQR_FACTOR} * (q3 - q1)"
+        upper = f"q3 + {IQR_FACTOR} * (q3 - q1)"
+        if custom_numeric_ranges and col in custom_numeric_ranges:
+            lower, upper = custom_numeric_ranges[col]
+
+        metrics_by_column[col] = con.execute(f"""
+            WITH cleaned AS (
+                SELECT IF({build_missing_condition(quoted, dtype)}, NULL, {quoted}) AS clean_value
+                FROM data_table
+            ),
+            quartiles AS (
+                SELECT
+                    quantile_cont(clean_value, 0.25) AS q1,
+                    quantile_cont(clean_value, 0.75) AS q3
+                FROM cleaned
+            )
+            SELECT
+                -- completeness and negative values
+                COUNT(clean_value) AS n_valid_values,
+                ROUND(100.0 * count_if(clean_value IS NULL) / NULLIF(COUNT(*), 0), 2) AS pct_missing_values,
+                ROUND(100.0 * count_if(clean_value < 0) / NULLIF(COUNT(*), 0), 2) AS pct_negative_values,
+                -- mean and standard deviation
+                ROUND(AVG(clean_value), 2) AS mean_value,
+                ROUND(STDDEV(clean_value), 2) AS std_value,
+                -- distribution
+                ROUND(MIN(clean_value), 2) AS min_value,
+                ROUND(quantile_cont(clean_value, 0.01), 2) AS p01,
+                ROUND(quantile_cont(clean_value, 0.25), 2) AS p25,
+                ROUND(quantile_cont(clean_value, 0.50), 2) AS median_value,
+                ROUND(quantile_cont(clean_value, 0.75), 2) AS p75,
+                ROUND(quantile_cont(clean_value, 0.99), 2) AS p99,
+                ROUND(MAX(clean_value), 2) AS max_value,
+                -- outliers
+                CAST(count_if(clean_value < {lower}) AS BIGINT) AS n_outlier_low,
+                CAST(count_if(clean_value > {upper}) AS BIGINT) AS n_outlier_high
+            FROM cleaned, quartiles
+        """
+        ).fetchdf().to_dict("records")[0]
+
+    return metrics_by_column
+
+
+def _inspect_text(con, columns):
+    """
+    Compute the metrics for text columns.
+
+    Args:
+        con: Open DuckDB connection with the data available as ``data_table``.
+        columns: List of (column name, DuckDB type name) tuples.
+
+    Returns:
+        A dict {column: {metric: value}}.
+    """
+
+    metrics_by_column = {}
+    for col, dtype in columns:
+        quoted = '"' + col.replace('"', '""') + '"'      # wrap the name in double quotes; a " inside the name is written twice
+        metrics_by_column[col] = con.execute(f"""
+            WITH cleaned AS (
+                SELECT
+                    {quoted} AS raw_value,
+                    IF({build_missing_condition(quoted, dtype)}, NULL, {quoted}) AS clean_value
+                FROM data_table
+            )
+            SELECT
+                -- completeness
+                COUNT(clean_value) AS n_valid_values,
+                ROUND(100.0 * count_if(clean_value IS NOT NULL) / NULLIF(COUNT(*), 0), 2) AS pct_valid_values,
+                ROUND(100.0 * count_if(clean_value IS NULL) / NULLIF(COUNT(*), 0), 2) AS pct_missing_values,
+                ROUND(100.0 * count_if(raw_value IS NULL) / NULLIF(COUNT(*), 0), 2) AS pct_NULL_values,
+                -- distinct values
+                COUNT(DISTINCT clean_value) AS n_unique_values,
+                COUNT(DISTINCT LOWER(TRIM(clean_value))) AS n_unique_normalized,
+                -- most frequent value
+                mode(clean_value) AS top_value,
+                ROUND(100.0 * (
+                    SELECT COUNT(*)
+                    FROM cleaned
+                    WHERE clean_value IS NOT NULL
+                    GROUP BY clean_value
+                    ORDER BY COUNT(*) DESC
+                    LIMIT 1
+                ) / NULLIF(COUNT(clean_value), 0), 2) AS pct_top_value,
+                -- length
+                MIN(LENGTH(clean_value)) AS min_length,
+                MAX(LENGTH(clean_value)) AS max_length
+            FROM cleaned
+        """
+        ).fetchdf().to_dict("records")[0] # create a dict with all metrics in one line, later needed for extraction
+
+    return metrics_by_column
+
+
+def _inspect_date(con, columns):
+    """
+    Compute the metrics for date and timestamp columns.
+
+    Args:
+        con: Open DuckDB connection with the data available as ``data_table``.
+        columns: List of (column name, DuckDB type name) tuples.
+
+    Returns:
+        A dict {column: {metric: value}}.
+    """
+    metrics_by_column = {}
+    for col, dtype in columns:
+        quoted = '"' + col.replace('"', '""') + '"'
+
+        metrics_by_column[col] = con.execute(f"""
+            SELECT
+                COUNT({quoted}) AS n_valid_values,
+                ROUND(100.0 * COUNT({quoted}) / NULLIF(COUNT(*), 0), 2) AS pct_valid_values,
+                ROUND(100.0 * count_if({quoted} IS NULL) / NULLIF(COUNT(*), 0), 2) AS pct_missing_values,
+                COUNT(DISTINCT CAST({quoted} AS DATE)) AS n_days,
+                COUNT(DISTINCT date_trunc('month', {quoted})) AS n_months,
+                COUNT(DISTINCT EXTRACT(YEAR FROM {quoted})) AS n_years,
+                ROUND(COUNT(DISTINCT CAST({quoted} AS DATE))
+                      / NULLIF(COUNT(DISTINCT date_trunc('month', {quoted})), 0), 1) AS avg_days_per_month,
+                MIN({quoted}) AS min_value,
+                MAX({quoted}) AS max_value
+            FROM data_table
+        """
+        ).fetchdf().to_dict("records")[0]
+
+    return metrics_by_column
+
+
+def _inspect_other(con, columns):
+    """
+    Compute the metrics for columns outside the other groups.
+
+    Args:
+        con: Open DuckDB connection with the data available as ``data_table``.
+        columns: List of (column name, DuckDB type name) tuples.
+
+    Returns:
+        A dict {column: {metric: value}}.
+    """
+    metrics_by_column = {}
+    for col, dtype in columns:
+        quoted = '"' + col.replace('"', '""') + '"'
+
+        metrics_by_column[col] = con.execute(f"""
+            SELECT
+                COUNT({quoted}) AS n_valid_values,
+                ROUND(100.0 * count_if({quoted} IS NULL) / NULLIF(COUNT(*), 0), 2) AS pct_missing_values,
+                COUNT(DISTINCT {quoted}) AS n_unique_values,
+                mode({quoted}) AS top_value
+            FROM data_table
+        """
+        ).fetchdf().to_dict("records")[0]
+
+    return metrics_by_column
+
+
 # -----------------------
 # Main engine functions
 # -----------------------
 
+
 def inspect_data_duckdb(path, columns=None, custom_numeric_ranges=None):
-    """Run per-column diagnostics with DuckDB and return a table and a report.
+    """
+    Run per-column diagnostics with DuckDB and return tables and a report.
 
     Pipeline: DuckDB engine's check entry point, called by ``core.inspect_data``
     when ``engine="duckdb"``. The file is queried through a view and never
@@ -166,8 +377,8 @@ def inspect_data_duckdb(path, columns=None, custom_numeric_ranges=None):
             IQR outlier bounds for those columns.
 
     Returns:
-        A (summary_df, report) tuple: the one-row-per-column overview table and
-        the per-column report dict.
+        A (tables, report) tuple: one DataFrame per non-empty column group, and
+        one report entry per column in the selected order.
 
     Raises:
         TypeError: If ``path`` is not a path to a .parquet file, or if
@@ -179,45 +390,45 @@ def inspect_data_duckdb(path, columns=None, custom_numeric_ranges=None):
     if not (isinstance(path, (str, Path)) and Path(path).suffix.lower() == ".parquet"):
         raise TypeError(f"Expected a path to a .parquet file, got: {path!r}")
 
-    report: dict = {}
+    group_functions = {
+        "id": _inspect_id,
+        "numeric": lambda con, cols: _inspect_numeric(con, cols, custom_numeric_ranges),
+        "text": _inspect_text,
+        "date": _inspect_date,
+        "other": _inspect_other,
+    }
+
     con = duckdb.connect()
     try:
         con.execute(f"CREATE VIEW data_table AS SELECT * FROM read_parquet('{path}')")
         schema = con.execute("DESCRIBE data_table").fetchall()
-        for col, dtype in _select_columns(schema, columns):
-            missing_cond = build_missing_condition(col, dtype)
-            total, missing = con.execute(
-                f"SELECT COUNT(*), SUM(CASE WHEN {missing_cond} THEN 1 ELSE 0 END) "
-                f"FROM data_table"
-            ).fetchone()
-            missing = int(missing or 0)
-            pct_missing = round((missing / total) * 100, 2) if total else 0.0
+        selected_columns = _select_columns(schema, columns)
 
-            custom_range = None
-            if custom_numeric_ranges and col in custom_numeric_ranges:
-                custom_range = custom_numeric_ranges[col]
-            numeric_overview = compute_numeric_overview(con, col, dtype, custom_range)
+        columns_by_group = {}
+        for col, dtype in selected_columns:
+            group = _column_group(col, dtype)
+            if group not in columns_by_group:
+                columns_by_group[group] = []    # appends empty list to a new group
+            columns_by_group[group].append((col, dtype))
 
-            if needs_uniqueness_check(col, dtype):
-                total_u, n_unique = con.execute(
-                    f"SELECT COUNT(*), COUNT(DISTINCT {col}) FROM data_table"
-                ).fetchone()
-                pct_unique = round((n_unique / total_u) * 100, 2) if total_u else 0.0
-                uniqueness = {"n_unique": int(n_unique), "pct": pct_unique}
-            else:
-                uniqueness = None
+        rows_by_group = {}
+        entries = {}
+        for group, group_columns in columns_by_group.items():
+            try:
+                metrics_by_column = group_functions[group](con, group_columns)
+            except Exception as error:
+                message = f"{type(error).__name__}: {error}"
+                metrics_by_column = {col: {"error": message} for col, _ in group_columns}
 
-            report[col] = {
-                "dtype": str(dtype),
-                "n_values": int(total),
-                "issues": {
-                    "missing_values": {"count": missing, "pct": pct_missing},
-                    "numeric_overview": numeric_overview,
-                    "uniqueness": uniqueness,
-                    "wrong_format": None,          # type inference is pandas-only
-                },
-            }
+            rows_by_group[group] = []
+            for col, dtype in group_columns:
+                metrics = metrics_by_column[col]
+                entries[col] = {"dtype": dtype, "group": group, "metrics": metrics}
+                rows_by_group[group].append({"column": col, "dtype": dtype, **metrics})
+
     finally:
         con.close()
 
-    return summary_from_report(report), report
+    report = {col: entries[col] for col, _ in selected_columns}  # original column order, not grouped
+
+    return tables_from_rows(rows_by_group), report

@@ -1,7 +1,7 @@
 """Gradio web interface for the Data Quality Toolkit.
 
 Lets a user pick one of the bundled example datasets and an engine, optionally narrow
-the check to a defined selection of columns and set their own outlier limits, and see the overview table and
+the check to a defined selection of columns and set their own outlier limits, and see one table per column type and
 the detailed report in the browser.
 
 Run locally:
@@ -19,6 +19,12 @@ import gradio as gr
 import pandas as pd
 
 from engines.core import inspect_data
+from engines.engines_config import (
+    ID_MISSING_TOKENS,
+    ID_NAME_PATTERNS,
+    MISSING_VALUE_TOKENS,
+    MONEY_NAME_WORDS,
+)
 from utils.general_utils import convert_json_to_python
 
 logger = logging.getLogger(__name__)
@@ -41,6 +47,15 @@ ENGINES = [
 # Shared width in pixels of the dataset, engine and limit blocks, so they line up as one row.
 CHOICE_WIDTH = 240
 
+# Table groups returned by the engines, in display order, with their headings.
+TABLE_TITLES = {
+    "id": "ID columns",
+    "numeric": "Numeric columns",
+    "text": "Text columns",
+    "date": "Date columns",
+    "other": "Other columns",
+}
+
 
 # === STATIC UI CONTENT ===
 
@@ -57,8 +72,8 @@ INSTRUCTIONS_MD = """
 
 **What you get**
 
-- **Overview table:** one row per column with counts of missing values, wrong types (pandas only), negative values, outliers and unique values.
-- **Detailed report:** the same per column, plus the outlier limits used and, for pandas, the values with the wrong type.
+- **Tables:** one per column type (ID, numeric, text, date, other), with one row per column. Only the types found in your selection appear, each with an explanation of its columns.
+- **Detailed report:** the same values, listed per column.
 
 **How outliers are found**
 
@@ -70,6 +85,150 @@ A value is an outlier if it lies below Q1 − 1.5 × IQR or above Q3 + 1.5 × IQ
 - **DuckDB** trusts the column types stored in a Parquet file and runs every check as SQL, without loading the file into memory.
 
 *The example data is synthetic and messy on purpose.*
+"""
+
+# Value lists for the explanations, read from the engine settings so the texts cannot drift apart.
+_PLACEHOLDERS = ", ".join(sorted(MISSING_VALUE_TOKENS))
+_ID_PLACEHOLDERS = ", ".join([*sorted(MISSING_VALUE_TOKENS), *ID_MISSING_TOKENS])
+_ID_ENDINGS = ", ".join(ID_NAME_PATTERNS.values())
+_MONEY_WORDS = ", ".join(MONEY_NAME_WORDS)
+
+# Introduces each table: which columns it lists and what counts as missing there.
+GROUP_INTRO = {
+    "id": f"""
+This table contains all columns with whole numbers or text that were classified as IDs.
+
+ID columns are recognised by the end of their name:<br>
+{_ID_ENDINGS}
+
+Missing values are empty cells and the following placeholders:<br>
+{_ID_PLACEHOLDERS}
+""",
+    "numeric": f"""
+This table contains all columns with whole or decimal numbers that were not classified as IDs.<br>
+In a CSV file, numeric columns with money indicators in their names are treated as decimal columns.
+
+Money indicators:<br>
+{_MONEY_WORDS}
+
+Missing values are empty cells and infinite values. In a CSV file also the following placeholders:<br>
+{_PLACEHOLDERS}
+
+Valid values are all values that are not missing and can be read as a number. In a CSV file, all other values are counted in `n_wrong_dtype`. Decimals in a whole-number column are counted there too, but stay valid.
+""",
+    "text": f"""
+This table contains all text columns that were not classified as IDs.
+
+Missing values are empty cells and the following placeholders:<br>
+{_PLACEHOLDERS}
+""",
+    "date": f"""
+This table contains all columns with dates or timestamps.
+
+Missing values are empty cells. In a CSV file also the following placeholders:<br>
+{_PLACEHOLDERS}
+
+Valid values are all values that are not missing and can be read as a date. In a CSV file, all other values are counted in `n_wrong_dtype`.
+""",
+    "other": f"""
+This table contains all columns that fit none of the other types, such as true/false columns.
+
+Missing values are empty cells. In a CSV file also the following placeholders:<br>
+{_PLACEHOLDERS}
+""",
+}
+
+# Explanation shown above each table, keyed like TABLE_TITLES.
+COLUMN_HELP = {
+    "id": """
+| Column | Description |
+|---|---|
+| `column` | Name of the column |
+| `dtype` | Data type of the column |
+| `n_valid_values` | Number of valid IDs |
+| `pct_valid_values` | Percentage of valid IDs |
+| `pct_missing_values` | Percentage of rows without a valid ID |
+| `pct_NULL_values` | Percentage of rows that are completely empty |
+| `n_unique_values` | Number of different IDs. Lower than `n_valid_values` means some IDs repeat |
+| `n_unique_normalized` | Like `n_unique_values`, but ignoring upper/lower case and spaces at the start or end |
+| `top_value` | Most frequent ID (one of them, if several are equally frequent) |
+| `pct_top_value` | Percentage of valid IDs equal to `top_value` |
+| `min_length`, `max_length` | Shortest and longest ID in characters |
+| `pct_digits_only` | Percentage of valid IDs written with the digits 0 to 9 only: `1001` counts, `A-1001` does not |
+| `min_id`, `max_id` | Smallest and largest of those digit-only IDs. IDs with letters or symbols are left out |
+""",
+    "numeric": """
+| Column | Description |
+|---|---|
+| `column` | Name of the column |
+| `dtype` | Data type of the column |
+| `n_valid_values` | Number of valid numbers |
+| `pct_missing_values` | Percentage of rows without a value |
+| `n_wrong_dtype` | Pandas only: values that are not numbers, or decimals in a whole-number column |
+| `pct_negative_values` | Percentage of rows below zero |
+| `mean_value` | Average |
+| `std_value` | Standard deviation: how far the values typically lie from the average |
+| `min_value`, `max_value` | Smallest and largest value |
+| `p01`, `p99` | Edges of the distribution: 1 % of the values lie below `p01`, 1 % above `p99`. Implausible numbers here point to errors or extreme cases |
+| `p25`, `p75` | The middle half of the values lies between these two |
+| `median_value` | Middle value: half lie below, half above |
+| `n_outlier_low`, `n_outlier_high` | Number of values below the lower or above the upper outlier limit |
+""",
+    "text": """
+| Column | Description |
+|---|---|
+| `column` | Name of the column |
+| `dtype` | Data type of the column |
+| `n_valid_values` | Number of valid values |
+| `pct_valid_values` | Percentage of valid values |
+| `pct_missing_values` | Percentage of rows without a valid value |
+| `pct_NULL_values` | Percentage of rows that are completely empty |
+| `n_unique_values` | Number of different values, exactly as written |
+| `n_unique_normalized` | Number of different values when `Berlin`, `berlin` and ` BERLIN ` count as one. Much lower than `n_unique_values` means inconsistent spelling |
+| `top_value` | Most frequent value |
+| `pct_top_value` | Percentage of valid values equal to `top_value` |
+| `min_length`, `max_length` | Shortest and longest value in characters |
+""",
+    "date": """
+| Column | Description |
+|---|---|
+| `column` | Name of the column |
+| `dtype` | Data type of the column |
+| `n_valid_values` | Number of valid dates |
+| `pct_valid_values` | Percentage of valid dates |
+| `pct_missing_values` | Percentage of rows without a date |
+| `n_wrong_dtype` | Pandas only: values that are not dates |
+| `n_days` | Number of different calendar days |
+| `n_months` | Number of different months, counted per year |
+| `n_years` | Number of different years |
+| `avg_days_per_month` | Average number of different days in each month that has data. A low value points to gaps |
+| `min_value`, `max_value` | Earliest and latest date |
+""",
+    "other": """
+| Column | Description |
+|---|---|
+| `column` | Name of the column |
+| `dtype` | Data type of the column |
+| `n_valid_values` | Number of valid values |
+| `pct_missing_values` | Percentage of empty rows |
+| `n_unique_values` | Number of different values |
+| `top_value` | Most frequent value |
+""",
+}
+
+_GROUP_NAMES = "".join(f"\n    - `{group}`: table \"{title}\"" for group, title in TABLE_TITLES.items())
+
+# Shown above the detailed report.
+REPORT_HELP = f"""
+The report holds the results in JSON form, the format to use when another program reads them. It has one entry per checked column. Click an entry to open or close it.
+
+Each entry has three parts:
+
+- **dtype:** the data type of the column. pandas guesses it from the values, DuckDB reads it from the file.
+- **group:** the table the column belongs to. It decides which values are calculated.{_GROUP_NAMES}
+- **metrics:** the calculated values. They have the same names and meanings as in the tables, see "About this table" there.
+
+A value of `null` means there is nothing to calculate. If a check fails, `metrics` holds only an `error` message.
 """
 
 # Shown in the status line before the first run.
@@ -176,6 +335,22 @@ def build_ranges(selected_columns, all_columns, lower_text, upper_text):
 
 # === RUN HANDLER ===
 
+def error_outputs(message: str):
+    """Build the outputs of run_check for a failed run.
+
+    Pipeline: called by run_check when an expected error occurs.
+
+    Args:
+        message: The error text shown in the status line.
+
+    Returns:
+        The same number of values as a successful run, with all results hidden.
+    """
+    hidden_blocks = [gr.update(visible=False) for _ in TABLE_TITLES]
+    empty_tables = [None for _ in TABLE_TITLES]
+    return f"⛔ {message}", None, gr.update(visible=False), *hidden_blocks, *empty_tables
+
+
 def run_check(dataset_name, engine, selected_columns, lower_text, upper_text):
     """Run inspect_data on the chosen dataset and return what the UI shows.
 
@@ -191,14 +366,15 @@ def run_check(dataset_name, engine, selected_columns, lower_text, upper_text):
         upper_text: Text of the upper limit field, possibly empty.
 
     Returns:
-        (status message, overview table, report as plain values, visibility update for
-        the results area). On an error the table and report are None, the results area
-        is hidden and the message says what went wrong.
+        (status message, report as plain values, visibility update for the results area,
+        one visibility update per table group, one table per table group). Groups without
+        columns are hidden. On an error everything is hidden and the message says what
+        went wrong.
     """
     try:
         all_columns = read_column_names(dataset_name)
         custom_ranges = build_ranges(selected_columns, all_columns, lower_text, upper_text)
-        summary_table, report = inspect_data(
+        tables, report = inspect_data(
             str(DATASETS[dataset_name]),
             engine=engine,
             columns=selected_columns or None,   # an empty selection means all columns
@@ -211,10 +387,10 @@ def run_check(dataset_name, engine, selected_columns, lower_text, upper_text):
             message = "Pandas reads CSV only. Select DuckDB for the Parquet file."
         else:
             message = "DuckDB reads Parquet only. Select Pandas for the CSV file."
-        return f"⛔ {message}", None, None, gr.update(visible=False)
+        return error_outputs(message)
     except (KeyError, ValueError) as e:
         # Expected user errors (e.g. only one limit filled in): show the message as it is.
-        return f"⛔ {e}", None, None, gr.update(visible=False)
+        return error_outputs(str(e))
 
     if custom_ranges:
         range_lower, range_upper = next(iter(custom_ranges.values()))
@@ -222,10 +398,14 @@ def run_check(dataset_name, engine, selected_columns, lower_text, upper_text):
     else:
         limits_note = " with automatic limits"
     status_message = (
-        f"✅ Checked {len(summary_table)} column(s) of **{dataset_name}** "
+        f"✅ Checked {len(report)} column(s) of **{dataset_name}** "
         f"with **{engine}**{limits_note}."
     )
-    return status_message, summary_table, convert_json_to_python(report), gr.update(visible=True)
+
+    block_updates = [gr.update(visible=group in tables) for group in TABLE_TITLES]
+    table_values = [tables.get(group) for group in TABLE_TITLES]   # None for a missing group
+    report_values = convert_json_to_python(report)
+    return status_message, report_values, gr.update(visible=True), *block_updates, *table_values
 
 
 # === STYLING ===
@@ -280,6 +460,11 @@ custom_css = """
     background: var(--color-accent) !important;
     border-color: var(--color-accent) !important;
     color: white !important;
+}
+
+/* Gap between the explanation text and the column table below it. */
+.bold-accordion .md table {
+    margin-top: 1.25rem;
 }
 
 /* Extra space above each output block, so button, status, table and report read as separate parts. */
@@ -369,10 +554,21 @@ with gr.Blocks(title="Data Quality Toolkit") as demo:
     # Hidden until the first successful run, so Gradio's empty placeholders never show.
     with gr.Column(visible=False) as results_area:
         # Own headings instead of the built-in labels, which Gradio draws in a very small font.
-        gr.Markdown("### Overview table", elem_classes=["output-block", "section-title"])
-        summary_view = gr.Dataframe(value=pd.DataFrame(), show_label=False, interactive=False)
+        # One hidden block per group, shown only when the run returns a table for it.
+        table_blocks = []
+        table_views = []
+        for group, title in TABLE_TITLES.items():
+            with gr.Column(visible=False) as table_block:
+                gr.Markdown(f"### {title}", elem_classes=["output-block", "section-title"])
+                with gr.Accordion("About this table", open=False, elem_classes="bold-accordion"):
+                    gr.Markdown(GROUP_INTRO[group] + COLUMN_HELP[group])
+                table_view = gr.Dataframe(value=pd.DataFrame(), show_label=False, interactive=False)
+            table_blocks.append(table_block)
+            table_views.append(table_view)
 
         gr.Markdown("### Detailed report", elem_classes=["output-block", "section-title"])
+        with gr.Accordion("About this report", open=False, elem_classes="bold-accordion"):
+            gr.Markdown(REPORT_HELP)
         report_view = gr.JSON(show_label=False)
 
     # A new dataset may have different columns, so the column buttons are rebuilt each time.
@@ -382,7 +578,7 @@ with gr.Blocks(title="Data Quality Toolkit") as demo:
     run_button.click(
         fn=run_check,
         inputs=[dataset_choice, engine_choice, column_choice, lower_limit_input, upper_limit_input],
-        outputs=[status_text, summary_view, report_view, results_area],
+        outputs=[status_text, report_view, results_area, *table_blocks, *table_views],
     )
 
 

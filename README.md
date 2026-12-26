@@ -2,23 +2,27 @@
 
 Get a quick overview of how clean a table is, column by column:   
 Missing values, outliers, unique values and, for messy CSV files - values of the wrong type.  
-The same check runs on pandas for small CSV files and on DuckDB for large Parquet files, and both return the same report.
+The results come as one table per column type: ID, numeric, text, date and other.  
+The same check runs on pandas for small CSV files and on DuckDB for large Parquet files, and both return the same structure.
 
 # **▶ [Try the live demo](https://data-quality-toolkit-production.up.railway.app)**:
 #### Pick an example dataset and an engine in your browser, no installation needed.
 
 ## 🔍 What it does
 
-- `inspect_data(data, engine=..., columns=None, custom_numeric_ranges=None)` returns an overview table (one row per column) and a detailed per column report: missing values, outliers, uniqueness, and for pandas also type issues. `columns` limits the check to some columns, `custom_numeric_ranges` replaces the automatic outlier limits, e.g. `{"Age": (18, 100)}`.
+- `inspect_data(data, engine=..., columns=None, custom_numeric_ranges=None)` returns `tables` and `report`.
+  - `tables`: one DataFrame per column type, each with the metrics that fit it (one row per column).
+  - `report`: the same values per column, with its `dtype`, `group` and `metrics`.
+  - `columns` limits the check to some columns, `custom_numeric_ranges` replaces the automatic outlier limits, e.g. `{"Age": (18, 100)}`.
 
 Two engines, one output:
 
 - `engine="pandas"` for small, messy CSV (a DataFrame or a path to a .csv file). It infers each column type, so it also flags values that do not fit (a numeric column with a stray text value).
 - `engine="duckdb"` for larger, typed data from Parquet. It runs the checks as SQL.
 
-Everything that must match across engines (what counts as missing, the IQR factor, the uniqueness rule) lives in `engines/engines_config.py`, so both engines stay in sync.
+Definitions shared by both engines (missing value placeholders, ID name patterns, the IQR factor) live in `engines/engines_config.py`, so both engines stay in sync.
 
-Note: the report's `dtype` field means the declared type for DuckDB and the inferred type for pandas.
+The report's `dtype` field means the declared type for DuckDB and the inferred type for pandas.
 
 
 ## 💾 Installation
@@ -37,10 +41,13 @@ from utils.notebook_utils import show_struct
 
 df = pd.read_csv("example_data/example-sales_data.csv")
 
-summary_table, report = inspect_data(df, engine="pandas")  # or engine="duckdb" for Parquet
+tables, report = inspect_data(df, engine="pandas")  # or engine="duckdb" for Parquet
 inspect_data(df, engine="pandas", columns=["Age"], custom_numeric_ranges={"Age": (18, 100)})
 
-summary_table          # one row per column, quick overview
+for group, table in tables.items():    # one table per column type
+    print(group)
+    display(table)
+
 show_struct(report)    # collapsible per column detail in a notebook
 ```
 
@@ -52,6 +59,13 @@ show_struct(report)    # collapsible per column detail in a notebook
 path themselves, so they run as-is after cloning.
   - Run test_pandas_engine.ipynb to try the pandas example
   - Run test_duckdb_engine.ipynb to try the duckdb example
+
+
+- To run the web app locally, start it from the project root and open http://localhost:7860:
+
+```bash
+python app.py
+```
 
 ## 📁 Example data
 - example_data/example-sales_data.csv: a small, synthetic, intentionally messy dataset.
@@ -67,10 +81,11 @@ path themselves, so they run as-is after cloning.
 │  ├─ duckdb_engine.py     ← DuckDB check
 │  └─ engines_config.py    ← shared cross-engine definitions
 ├─ utils/
-│  ├─ general_utils.py     ← builds the overview table from a report
+│  ├─ general_utils.py     ← builds the result tables, converts reports to plain values
 │  └─ notebook_utils.py    ← collapsible report viewer for notebooks
 ├─ notebooks/              ← runnable examples (one per engine)
 ├─ example_data/           ← sample datasets
+├─ app.py                  ← Gradio web app (the live demo)
 ├─ README.md
 └─ requirements.txt
 ```

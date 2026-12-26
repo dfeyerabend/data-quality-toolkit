@@ -109,3 +109,18 @@ def summary_from_report(report: Dict[str, Any]) -> pd.DataFrame:
             "pct_unique": pct_unique,
         })
     return pd.DataFrame(rows)
+
+def tables_from_rows(rows_by_group: Dict[str, list]) -> Dict[str, pd.DataFrame]:
+    """
+    Turn the rows of each column group into a table.
+
+    Pipeline: called by the DuckDB engine after all group functions have run.
+
+    Args:
+        rows_by_group: {group: list of row dicts}; the keys of the rows become
+            the table columns.
+
+    Returns:
+        A dict {group: DataFrame}.
+    """
+    return {group: pd.DataFrame(rows) for group, rows in rows_by_group.items()}

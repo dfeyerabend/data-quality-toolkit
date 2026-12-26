@@ -19,7 +19,8 @@ def inspect_data(data, engine="duckdb", *, columns=None, custom_numeric_ranges=N
             IQR outlier bounds for those columns.
 
     Returns:
-        A (summary_table, report) tuple as produced by the engine.
+        A (tables, report) tuple as produced by the engine: one table per column
+        group and one report entry per column.
 
     Raises:
         ValueError: If ``engine`` is not a known engine.
